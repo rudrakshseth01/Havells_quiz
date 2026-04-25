@@ -39,7 +39,15 @@ const POINTS_SPEED_MAX = 100;
 function Root() {
   const [t, setTweak] = useTweaks(TWEAK_DEFAULTS);
   const theme = useMemo(() => buildTheme(t.accentTheme), [t.accentTheme]);
-  const [route, setRoute] = useState('console'); // 'console' | 'live'
+  const initialRoute = useMemo(() => {
+    try {
+      const r = new URLSearchParams(location.search).get('route');
+      return r === 'live' ? 'live' : 'console';
+    } catch (e) {
+      return 'console';
+    }
+  }, []);
+  const [route, setRoute] = useState(initialRoute); // 'console' | 'live'
   const [liveQuiz, setLiveQuiz] = useState(null); // quiz the admin launched
 
   const handleLaunchGame = (quiz) => {
@@ -125,8 +133,28 @@ function RouteShell({ theme, route, setRoute, children }) {
 // LiveGame — the original split-screen demo (admin desktop + player phone)
 // ─────────────────────────────────────────────────────────────
 function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
-  const ROOM_CODE = quiz?.roomCode || DEFAULT_ROOM_CODE;
+  const queryRoomCode = useMemo(() => {
+    try {
+      return (new URLSearchParams(location.search).get('room') || '').toUpperCase();
+    } catch (e) {
+      return '';
+    }
+  }, []);
+  const ROOM_CODE = queryRoomCode || quiz?.roomCode || DEFAULT_ROOM_CODE;
   const ACTIVE_QUESTIONS = quiz?.questions?.length ? quiz.questions : QUESTIONS;
+  const viewMode = useMemo(() => {
+    try {
+      const m = (new URLSearchParams(location.search).get('mode') || 'split').toLowerCase();
+      return (m === 'admin' || m === 'player') ? m : 'split';
+    } catch (e) {
+      return 'split';
+    }
+  }, []);
+  const sb = useMemo(() => window.QuizLiveSupabase?.getClient?.() || null, []);
+  const supabaseEnabled = !!sb;
+  const [realtimeMode, setRealtimeMode] = useState(false);
+  const [dbGameId, setDbGameId] = useState(null);
+  const channelRef = useRef(null);
 
   // Game state machine
   const [phase, setPhase] = useState('lobby'); // lobby | question | reveal | leaderboard | final
@@ -140,7 +168,7 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
   const [reactions, setReactions] = useState([]); // {id, playerId, name, emoji, x, drift, accent}
 
   // Player-side flow (the phone we control)
-  const ME_ID = 'me';
+  const [meId, setMeId] = useState('me');
   const [meStage, setMeStage] = useState('join'); // join | avatar | lobby | question | result
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
@@ -148,8 +176,97 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
   const [picked, setPicked] = useState(null);
   const [lockedAt, setLockedAt] = useState(null);
 
-  const me = players.find((p) => p.id === ME_ID);
+  const me = players.find((p) => p.id === meId);
   const currentQ = ACTIVE_QUESTIONS[qIndex];
+
+  // ── initialize / sync game + players from Supabase when available ──
+  useEffect(() => {
+    if (!supabaseEnabled) return;
+    let cancelled = false;
+
+    const toUiPlayer = (row) => ({
+      id: row.id,
+      name: row.player_name,
+      avatarId: row.avatar_key || 'ninja',
+      score: row.score || 0,
+    });
+
+    const run = async () => {
+      const { data: game, error: gameErr } = await sb
+        .from('games')
+        .upsert({ room_code: ROOM_CODE, title: quiz?.title || 'Untitled Quiz' }, { onConflict: 'room_code' })
+        .select('id,status,current_question_index')
+        .single();
+
+      if (gameErr || !game || cancelled) {
+        setRealtimeMode(false);
+        return;
+      }
+      setRealtimeMode(true);
+      setDbGameId(game.id);
+
+      if (game.status === 'live') {
+        setPhase('question');
+        setQIndex(game.current_question_index || 0);
+        setMeStage('question');
+      } else if (game.status === 'finished') {
+        setPhase('final');
+      }
+
+      const { data: rows } = await sb
+        .from('players')
+        .select('id,player_name,score,avatar_key')
+        .eq('game_id', game.id)
+        .order('joined_at', { ascending: true });
+      if (!cancelled && rows) setPlayers(rows.map(toUiPlayer));
+
+      const ch = sb.channel(`game:${game.id}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'players', filter: `game_id=eq.${game.id}` }, (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const p = toUiPlayer(payload.new);
+            setPlayers((ps) => ps.some((x) => x.id === p.id) ? ps : [...ps, p]);
+            return;
+          }
+          if (payload.eventType === 'UPDATE') {
+            const p = toUiPlayer(payload.new);
+            setPlayers((ps) => ps.map((x) => x.id === p.id ? p : x));
+          }
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'reactions', filter: `game_id=eq.${game.id}` }, (payload) => {
+          const emoji = payload.new?.emoji;
+          const pid = payload.new?.player_id;
+          if (!emoji || !pid) return;
+          const p = (players.find((x) => x.id === pid) || {}).name || 'Player';
+          pushReaction(pid, p, emoji);
+        })
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'games', filter: `id=eq.${game.id}` }, (payload) => {
+          const g = payload.new;
+          if (!g) return;
+          if (g.status === 'finished') {
+            setPhase('final');
+            return;
+          }
+          if (g.status === 'live') {
+            setQIndex(g.current_question_index || 0);
+            setPicked(null); setLockedAt(null);
+            setPhase('question');
+            setMeStage('question');
+          }
+        });
+
+      ch.subscribe();
+      channelRef.current = ch;
+    };
+
+    run();
+    return () => {
+      cancelled = true;
+      if (channelRef.current) {
+        sb.removeChannel(channelRef.current);
+        channelRef.current = null;
+      }
+    };
+  }, [supabaseEnabled, ROOM_CODE]);
 
   // ── auto-fill code (as if scanned from QR) ──
   useEffect(() => {
@@ -173,6 +290,7 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
   const addPlayer = useCallback((p) => setPlayers((ps) => ps.some((x) => x.id === p.id) ? ps : [...ps, p]), []);
 
   useEffect(() => {
+    if (realtimeMode) return;
     // Seed initial bots after small delay
     const delays = [600, 1200, 1900, 2700, 3500, 4400, 5400, 6500, 7800, 9100, 10500];
     const timers = delays.map((d, i) => setTimeout(() => {
@@ -184,6 +302,7 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
   }, [addPlayer]);
 
   const simulateOne = () => {
+    if (realtimeMode) return;
     const i = players.length;
     const idx = i + 11; // offset past auto-bots
     addPlayer({
@@ -196,10 +315,11 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
 
   // ── bots react in lobby ──
   useEffect(() => {
+    if (realtimeMode) return;
     if (phase !== 'lobby') return;
     const tick = () => {
       if (players.length < 2) return;
-      const bots = players.filter((p) => p.id !== ME_ID);
+      const bots = players.filter((p) => p.id !== meId);
       if (bots.length === 0) return;
       const bot = bots[Math.floor(Math.random() * bots.length)];
       const emoji = EMOJIS[Math.floor(Math.random() * EMOJIS.length)];
@@ -243,8 +363,9 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
 
   // ── bots answer the question ──
   useEffect(() => {
+    if (realtimeMode) return;
     if (phase !== 'question') return;
-    const bots = players.filter((p) => p.id !== ME_ID);
+    const bots = players.filter((p) => p.id !== meId);
     const timers = bots.map((bot) => {
       const delay = (300 + Math.random() * (currentQ.duration * 1000 * 0.7)) / t.timerSpeed;
       return setTimeout(() => {
@@ -256,7 +377,7 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
     });
     return () => timers.forEach(clearTimeout);
     // eslint-disable-next-line
-  }, [phase, qIndex]);
+  }, [phase, qIndex, realtimeMode]);
 
   // ── auto-advance: if everyone has answered the current question, end it ──
   useEffect(() => {
@@ -296,23 +417,48 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
 
   // ─── Handlers ───
   const onJoin = () => {
-    addPlayer({ id: ME_ID, name: name || 'You', avatarId: 'ninja', score: 0 });
-    setMeStage('avatar');
+    if (!realtimeMode || !dbGameId) {
+      addPlayer({ id: meId, name: name || 'You', avatarId: 'ninja', score: 0 });
+      setMeStage('avatar');
+      return;
+    }
+
+    sb.from('players')
+      .insert([{ game_id: dbGameId, player_name: name || 'You', avatar_key: 'ninja' }])
+      .select('id,player_name,score,avatar_key')
+      .single()
+      .then(({ data }) => {
+        if (!data) return;
+        setMeId(data.id);
+        setPlayers((ps) => ps.some((p) => p.id === data.id)
+          ? ps
+          : [...ps, { id: data.id, name: data.player_name, avatarId: data.avatar_key || 'ninja', score: data.score || 0 }]);
+        setMeStage('avatar');
+      });
   };
   const onSelectAvatar = (id) => setSelectedAvatar(id);
   const onConfirmAvatar = () => {
     if (!selectedAvatar) return;
-    setPlayers((ps) => ps.map((p) => p.id === ME_ID ? { ...p, avatarId: selectedAvatar } : p));
+    if (realtimeMode) {
+      sb.from('players').update({ avatar_key: selectedAvatar }).eq('id', meId).then(() => {});
+    }
+    setPlayers((ps) => ps.map((p) => p.id === meId ? { ...p, avatarId: selectedAvatar } : p));
     setMeStage('lobby');
   };
-  const onMyReact = (emoji) => pushReaction(ME_ID, 'You', emoji);
+  const onMyReact = (emoji) => {
+    if (realtimeMode && dbGameId && meId !== 'me') {
+      sb.from('reactions').insert([{ game_id: dbGameId, player_id: meId, emoji }]).then(() => {});
+      return;
+    }
+    pushReaction(meId, 'You', emoji);
+  };
 
   const onPick = (i) => {
     if (picked !== null) return;
     setPicked(i);
     const elapsed = currentQ.duration - timeLeft;
     setLockedAt({ option: i, elapsed });
-    submitAnswer(ME_ID, i, elapsed);
+    submitAnswer(meId, i, elapsed);
   };
 
   const startGame = () => {
@@ -321,6 +467,12 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
     setQuestionStartedAt(Date.now());
     setPhase('question');
     setMeStage('question');
+    if (realtimeMode && dbGameId) {
+      sb.from('games')
+        .update({ status: 'live', current_question_index: 0, question_started_at: new Date().toISOString() })
+        .eq('id', dbGameId)
+        .then(() => {});
+    }
   };
   const endQuestion = () => {
     setPhase('reveal');
@@ -340,12 +492,21 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
   const goNext = () => {
     if (qIndex + 1 >= ACTIVE_QUESTIONS.length) {
       setPhase('final');
+      if (realtimeMode && dbGameId) {
+        sb.from('games').update({ status: 'finished' }).eq('id', dbGameId).then(() => {});
+      }
       return;
     }
     setQIndex((i) => i + 1);
     setPicked(null); setLockedAt(null);
     setQuestionStartedAt(Date.now());
     setPhase('question');
+    if (realtimeMode && dbGameId) {
+      sb.from('games')
+        .update({ status: 'live', current_question_index: qIndex + 1, question_started_at: new Date().toISOString() })
+        .eq('id', dbGameId)
+        .then(() => {});
+    }
   };
   const endGame = () => setPhase('final');
 
@@ -356,7 +517,7 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
   else if (phase === 'final') phoneStage = 'final';
 
   // Last result for the player
-  const myAns = answers.find((a) => a.playerId === ME_ID && a.questionId === currentQ?.id);
+  const myAns = answers.find((a) => a.playerId === meId && a.questionId === currentQ?.id);
 
   return (
     <div style={{
@@ -368,11 +529,15 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
       <TopBar theme={theme} phase={phase} qIndex={qIndex} qTotal={ACTIVE_QUESTIONS.length} playerCount={players.length} roomCode={ROOM_CODE} title={quiz?.title} onBackToConsole={onBackToConsole} />
 
       <div style={{
-        flex: 1, display: 'grid', gridTemplateColumns: '1.5fr 1fr', gap: 28, padding: '20px 36px 40px',
+        flex: 1,
+        display: 'grid',
+        gridTemplateColumns: viewMode === 'split' ? '1.5fr 1fr' : '1fr',
+        gap: 28,
+        padding: '20px 36px 40px',
         alignItems: 'stretch',
       }}>
         {/* Admin (desktop) */}
-        <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+        {viewMode !== 'player' && (<div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
           <SectionLabel theme={theme} title="Admin · Desktop" sub="quiz.live/admin" dotColor="#FF4D6D" />
           <div style={{
             flex: 1, borderRadius: 14, overflow: 'hidden',
@@ -424,10 +589,10 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
               </div>
             </ChromeWindow>
           </div>
-        </div>
+        </div>)}
 
         {/* Player (phone) */}
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', minWidth: 0 }}>
+        {viewMode !== 'admin' && (<div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', minWidth: 0 }}>
           <SectionLabel theme={theme} title="Player · iPhone" sub={me ? `${me.name}` : 'Anika M.'} dotColor="#1ED760" full />
           <div style={{ marginTop: 4 }}>
             <IOSDevice width={360} height={780} dark>
@@ -473,7 +638,7 @@ function LiveGame({ theme, quiz, onBackToConsole, t, setTweak }) {
               </div>
             </IOSDevice>
           </div>
-        </div>
+        </div>)}
       </div>
 
       <BottomBar theme={theme} phase={phase} onStart={startGame} onNext={nextQuestion} onEnd={endGame} canStart={players.length > 0} qIndex={qIndex} qTotal={ACTIVE_QUESTIONS.length} />

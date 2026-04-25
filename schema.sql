@@ -59,12 +59,14 @@ create table if not exists players (
   game_id      uuid not null references games(id) on delete cascade,
   player_name  text not null,
   avatar_id    uuid references avatars(id),
+  avatar_key   text,
   score        int not null default 0,
   joined_at    timestamptz not null default now(),
   -- Anonymous client identity (kept in localStorage on the device)
   client_token uuid not null default uuid_generate_v4(),
   unique (game_id, player_name)
 );
+alter table players add column if not exists avatar_key text;
 create index if not exists players_game_id_idx on players (game_id);
 
 -- 4. questions
@@ -194,11 +196,19 @@ create policy "games: public read"  on games for select using (true);
 create policy "games: host insert"  on games for insert with check (auth.uid() = host_id);
 create policy "games: host update"  on games for update using (auth.uid() = host_id);
 create policy "games: host delete"  on games for delete using (auth.uid() = host_id);
+-- Prototype compatibility: allow anonymous game writes (no auth flow in gameplay screens yet).
+create policy "games: open insert"  on games for insert with check (true);
+create policy "games: open update"  on games for update using (true) with check (true);
 
 -- Players: anyone in a waiting/live game can read the roster; insert is open
 -- (anonymous join) but constrained to existing game; update only via RPC.
 create policy "players: public read" on players for select using (true);
 create policy "players: open join"   on players for insert with check (
+  exists (select 1 from games g where g.id = game_id and g.status in ('waiting','live'))
+);
+create policy "players: open update" on players for update using (
+  exists (select 1 from games g where g.id = game_id and g.status in ('waiting','live'))
+) with check (
   exists (select 1 from games g where g.id = game_id and g.status in ('waiting','live'))
 );
 

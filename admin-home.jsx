@@ -3,6 +3,7 @@
 
 const AHM = window.Motion.motion;
 const { useState: ahUseState, useEffect: ahUseEffect, useMemo: ahUseMemo } = React;
+const { useState: ahUseState2, useEffect: ahUseEffect2 } = React;
 
 const STORAGE_KEY_PREFIX = 'quizlive.library.v3:';
 const SEEDED_USER = 'Rohit Agarwal';
@@ -982,7 +983,7 @@ function LaunchModal({ theme, quiz, onClose, onRegenerate, onGoLive }) {
             width: 200, height: 200, borderRadius: 16, padding: 12,
             background: '#FFFFFF', display: 'flex', alignItems: 'center', justifyContent: 'center',
           }}>
-            <FakeQR code={quiz.roomCode} />
+            <LiveQR code={quiz.roomCode} />
           </div>
 
           <div>
@@ -1036,6 +1037,34 @@ function LaunchModal({ theme, quiz, onClose, onRegenerate, onGoLive }) {
       </AHM.div>
     </div>
   );
+}
+
+function LiveQR({ code }) {
+  const [src, setSrc] = ahUseState2('');
+
+  ahUseEffect2(() => {
+    let mounted = true;
+    const run = async () => {
+      if (!window.QRCode || !window.QRCode.toDataURL) {
+        setSrc('');
+        return;
+      }
+      try {
+        const url = `${location.origin}${location.pathname}?route=live&mode=player&room=${encodeURIComponent((code || '').toUpperCase())}`;
+        const dataUrl = await window.QRCode.toDataURL(url, { width: 176, margin: 1 });
+        if (mounted) setSrc(dataUrl);
+      } catch (e) {
+        if (mounted) setSrc('');
+      }
+    };
+    run();
+    return () => { mounted = false; };
+  }, [code]);
+
+  if (src) {
+    return <img src={src} alt={`Join room ${code}`} width="176" height="176" style={{ display: 'block' }} />;
+  }
+  return <FakeQR code={code} />;
 }
 
 // Deterministic fake QR — visual placeholder; production uses `qrcode` lib

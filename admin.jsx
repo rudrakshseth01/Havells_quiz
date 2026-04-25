@@ -2,6 +2,35 @@
 
 const Am = window.Motion.motion;
 const AAP = window.Motion.AnimatePresence;
+const { useState: adUseState, useEffect: adUseEffect } = React;
+
+function LiveQR({ roomCode, size = 180 }) {
+  const [src, setSrc] = adUseState('');
+
+  adUseEffect(() => {
+    let mounted = true;
+    const mk = async () => {
+      if (!window.QRCode || !window.QRCode.toDataURL) {
+        setSrc('');
+        return;
+      }
+      try {
+        const url = `${location.origin}${location.pathname}?route=live&mode=player&room=${encodeURIComponent(roomCode || 'HVL247')}`;
+        const dataUrl = await window.QRCode.toDataURL(url, { width: size, margin: 1 });
+        if (mounted) setSrc(dataUrl);
+      } catch (e) {
+        if (mounted) setSrc('');
+      }
+    };
+    mk();
+    return () => { mounted = false; };
+  }, [roomCode, size]);
+
+  if (src) {
+    return <img src={src} alt={`Join room ${roomCode}`} width={size} height={size} style={{ borderRadius: 8, display: 'block' }} />;
+  }
+  return <FakeQR roomCode={roomCode} size={size} />;
+}
 
 // QR code — drawn directly with SVG modules. Uses a deterministic pseudo-random
 // pattern keyed off the room code (it's a mockup of a QR; the real impl would
@@ -106,7 +135,7 @@ function AdminLobby({ theme, roomCode, players, reactions, onStart, onSimulate }
           margin: '6px auto', padding: 10, borderRadius: 14,
           background: '#fff', border: `1px solid ${theme.panelLine}`,
         }}>
-          <FakeQR roomCode={roomCode} size={180} />
+          <LiveQR roomCode={roomCode} size={180} />
         </div>
 
         <div style={{ fontSize: 12, color: theme.dim, textAlign: 'center', lineHeight: 1.5 }}>
